@@ -654,6 +654,8 @@ static struct net_pkt *gmac_extract_and_replace_buffers(struct gmac_queue *queue
 		rx_frag_list[tail] = frag;
 		gmac_dcache_invalidate(frag->data, CONFIG_NET_BUF_DATA_SIZE);
 		rx_desc->status = 0U;
+		/* Write the status word before giving the descriptor back to the GMAC. */
+		barrier_dmem_fence_full();
 		rx_desc->addr = ((uint32_t)frag->data & GMAC_RXW0_ADDR) |
 				(rx_desc->addr & GMAC_RXW0_WRAP);
 
