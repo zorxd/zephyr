@@ -126,7 +126,6 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 			#erase-block-cells = <2>;
-			status = "disabled";
 
 			flash0: flash@400000 {
 				compatible = "atmel,sam-flash", "soc-nv-flash";
