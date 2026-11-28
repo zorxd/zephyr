@@ -238,8 +238,8 @@ struct gmac_queue {
 
 	/** Number of RX frames dropped by the driver */
 	volatile uint32_t err_rx_frames_dropped;
-	/** Number of times receive queue was flushed */
-	volatile uint32_t err_rx_flushed_count;
+	/** Number of RX error interrupts (buffer not available, overrun) */
+	volatile uint32_t err_rx_count;
 	/** Number of times transmit queue was flushed */
 	volatile uint32_t err_tx_flushed_count;
 
