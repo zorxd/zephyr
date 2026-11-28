@@ -1756,6 +1756,62 @@ static int eth_initialize(const struct device *dev)
 	return retval;
 }
 
+/*
+ * The receiver can stop after a "buffer not available" event (RSR.BNA): RXEN
+ * stays set and the descriptor it points to is free again, but no frame is
+ * received, or even counted, until reception is restarted. It is taken as
+ * stalled when a BNA was seen at the previous check, the receive queue pointer
+ * has not moved since and the descriptor at that pointer is free.
+ */
+static void rx_check_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct eth_sam_dev_data *dev_data =
+		CONTAINER_OF(dwork, struct eth_sam_dev_data, rx_check_work);
+	const struct device *dev = net_if_get_device(dev_data->iface);
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
+	struct gmac_desc *desc;
+	bool restarted = false;
+	unsigned int key;
+	uint32_t rbqb;
+
+	key = irq_lock();
+
+	rbqb = gmac->GMAC_RBQB;
+	desc = (struct gmac_desc *)(rbqb & GMAC_RBQB_ADDR_Msk);
+
+	if (dev_data->rx_check_armed && (rbqb == dev_data->rx_check_rbqb) &&
+	    ((desc->w0 & GMAC_RXW0_OWNERSHIP) == 0U) &&
+	    ((gmac->GMAC_NCR & GMAC_NCR_RXEN) != 0U)) {
+		gmac->GMAC_NCR &= ~GMAC_NCR_RXEN;
+		gmac->GMAC_NCR |= GMAC_NCR_RXEN;
+		dev_data->rx_restart_count++;
+		restarted = true;
+	}
+
+	dev_data->rx_check_armed = false;
+	if ((gmac->GMAC_RSR & GMAC_RSR_BNA) != 0U) {
+		/* Write one to clear */
+		gmac->GMAC_RSR = GMAC_RSR_BNA;
+		dev_data->rx_check_armed = true;
+		dev_data->rx_check_rbqb = rbqb;
+		/* Backstop: give back whatever the GMAC waits on */
+		eth_rx(gmac, &dev_data->queue_list[GMAC_QUE_0], true);
+	}
+
+	irq_unlock(key);
+
+	if (restarted) {
+		LOG_WRN("%s receiver stalled, restarted (%u, %u RX errors, %u RX drops)",
+			dev->name, dev_data->rx_restart_count,
+			dev_data->queue_list[GMAC_QUE_0].err_rx_count,
+			dev_data->queue_list[GMAC_QUE_0].err_rx_frames_dropped);
+	}
+
+	(void)k_work_reschedule(&dev_data->rx_check_work,
+				K_MSEC(CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS));
+}
+
 static void phy_link_state_changed(const struct device *pdev,
 				   struct phy_link_state *state,
 				   void *user_data)
@@ -1773,10 +1829,18 @@ static void phy_link_state_changed(const struct device *pdev,
 
 		/* Set up link */
 		link_configure((Gmac *)DEVICE_MMIO_GET(dev), state->speed);
+
+		if (CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS > 0) {
+			dev_data->rx_check_armed = false;
+			(void)k_work_reschedule(&dev_data->rx_check_work,
+						K_MSEC(CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS));
+		}
 	} else if (!is_up && dev_data->link_up) {
 		/* Announce link down status */
 		dev_data->link_up = false;
 		net_eth_carrier_off(dev_data->iface);
+
+		(void)k_work_cancel_delayable(&dev_data->rx_check_work);
 	}
 }
 
@@ -1799,6 +1863,7 @@ static void eth_iface_init(struct net_if *iface)
 	int i;
 
 	dev_data->iface = iface;
+	k_work_init_delayable(&dev_data->rx_check_work, rx_check_work_handler);
 
 	ethernet_init(iface);
 
