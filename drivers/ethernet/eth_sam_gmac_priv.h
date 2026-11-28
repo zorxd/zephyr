@@ -274,6 +274,14 @@ struct eth_sam_dev_data {
 	uint8_t mac_addr[6];
 	bool link_up;
 	struct gmac_queue queue_list[GMAC_QUEUE_NUM];
+	/** Receiver stall check */
+	struct k_work_delayable rx_check_work;
+	/** Receive queue pointer when the last BNA was seen */
+	uint32_t rx_check_rbqb;
+	/** A BNA was seen at the previous check */
+	bool rx_check_armed;
+	/** Number of receiver restarts */
+	uint32_t rx_restart_count;
 };
 
 #endif /* ZEPHYR_DRIVERS_ETHERNET_ETH_SAM_GMAC_PRIV_H_ */
