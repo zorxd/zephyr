@@ -255,6 +255,14 @@ struct gmac_queue {
 	volatile uint32_t err_rx_count;
 	/** Number of times transmit queue was flushed */
 	volatile uint32_t err_tx_flushed_count;
+	/** RX descriptors given back to the GMAC, for the stall check */
+	uint32_t rx_released;
+	/** rx_released at the last stall check */
+	uint32_t rx_check_released;
+	/** "Buffer not available" (RXUBR) seen since the last stall check */
+	volatile bool rx_bna;
+	/** RXUBR was seen in the period before the last stall check */
+	bool rx_check_armed;
 
 	enum queue_idx que_idx;
 };
@@ -287,10 +295,6 @@ struct eth_sam_dev_data {
 	struct gmac_queue queue_list[GMAC_QUEUE_NUM];
 	/** Receiver stall check */
 	struct k_work_delayable rx_check_work;
-	/** Receive queue pointer when the last BNA was seen */
-	uint32_t rx_check_rbqb;
-	/** A BNA was seen at the previous check */
-	bool rx_check_armed;
 	/** Number of receiver restarts */
 	uint32_t rx_restart_count;
 };

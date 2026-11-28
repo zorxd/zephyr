@@ -1189,6 +1189,7 @@ static void rx_desc_release(struct gmac_queue *queue, uint16_t count)
 	}
 
 	rx_desc_list->tail = tail;
+	queue->rx_released += count;
 }
 
 static void rx_frame_drop(struct gmac_queue *queue, uint16_t count)
@@ -1213,7 +1214,6 @@ static uint16_t rx_frame_find(Gmac *gmac, struct gmac_queue *queue, bool bna)
 	struct gmac_desc_list *rx_desc_list = &queue->rx_desc_list;
 	const uint16_t len = rx_desc_list->len;
 	struct gmac_desc *rx_desc;
-	volatile uint32_t *rbqb;
 	uint16_t count = 0U;
 	uint32_t frame_len;
 	uint32_t w1;
@@ -1252,15 +1252,15 @@ static uint16_t rx_frame_find(Gmac *gmac, struct gmac_queue *queue, bool bna)
 		return 0U;
 	}
 
-#if GMAC_ACTIVE_PRIORITY_QUEUE_NUM >= 1
-	rbqb = (queue->que_idx == GMAC_QUE_0) ? &gmac->GMAC_RBQB
-					     : &gmac->GMAC_RBQBAPQ[queue->que_idx - 1];
-#else
-	rbqb = &gmac->GMAC_RBQB;
-#endif
+	/*
+	 * Only RBQB reads back the current descriptor: RBQBAPQ returns the base
+	 * address, so an incomplete frame a priority queue waits on is left to
+	 * the stall check (rx_check_work_handler()).
+	 */
 	if (count == len ||
-	    (bna && (*rbqb & GMAC_RBQB_ADDR_Msk) ==
-			    (uint32_t)&rx_desc_list->buf[rx_desc_list->tail])) {
+	    (bna && queue->que_idx == GMAC_QUE_0 &&
+	     (gmac->GMAC_RBQB & GMAC_RBQB_ADDR_Msk) ==
+		     (uint32_t)&rx_desc_list->buf[rx_desc_list->tail])) {
 		rx_frame_drop(queue, count);
 	}
 
@@ -1348,6 +1348,7 @@ static struct net_pkt *frame_get(struct gmac_queue *queue, uint16_t count)
 	}
 
 	rx_desc_list->tail = tail;
+	queue->rx_released += count;
 	LOG_DBG("Frame complete: rx=%p, tail=%d", rx_frame, tail);
 
 	return rx_frame;
@@ -1630,6 +1631,9 @@ static void queue0_isr(const struct device *dev)
 		if (isr & GMAC_INT_RX_ERR_BITS) {
 			queue->err_rx_count++;
 		}
+		if (isr & GMAC_IER_RXUBR) {
+			queue->rx_bna = true;
+		}
 		tail_desc = &rx_desc_list->buf[rx_desc_list->tail];
 		LOG_DBG("%s rx.w1=0x%08x, tail=%d", dev->name,
 			tail_desc->w1,
@@ -1680,6 +1684,9 @@ static inline void priority_queue_isr(const struct device *dev,
 	if (isrpq & (GMAC_ISRPQ_RCOMP | GMAC_INTPQ_RX_ERR_BITS)) {
 		if (isrpq & GMAC_INTPQ_RX_ERR_BITS) {
 			queue->err_rx_count++;
+		}
+		if (isrpq & GMAC_IERPQ_RXUBR) {
+			queue->rx_bna = true;
 		}
 		tail_desc = &rx_desc_list->buf[rx_desc_list->tail];
 		LOG_DBG("%s rx.w1=0x%08x, tail=%d", dev->name,
@@ -1785,11 +1792,40 @@ static int eth_initialize(const struct device *dev)
 }
 
 /*
- * The receiver can stop after a "buffer not available" event (RSR.BNA): RXEN
- * stays set and the descriptor it points to is free again, but no frame is
- * received, or even counted, until reception is restarted. It is taken as
- * stalled when a BNA was seen at the previous check, the receive queue pointer
- * has not moved since and the descriptor at that pointer is free.
+ * Give all the RX descriptors of a queue back to the GMAC, with the buffers they
+ * hold, and point the GMAC at the first one. Reception must be disabled.
+ */
+static void rx_queue_reset(Gmac *gmac, struct gmac_queue *queue)
+{
+	struct gmac_desc_list *rx_desc_list = &queue->rx_desc_list;
+
+	for (int i = 0; i < rx_desc_list->len; i++) {
+		if ((rx_desc_list->buf[i].w0 & GMAC_RXW0_OWNERSHIP) != 0U) {
+			/* Incomplete frame left in the ring */
+			queue->err_rx_frames_dropped++;
+			break;
+		}
+	}
+
+	rx_desc_list->tail = 0U;
+	rx_desc_release(queue, rx_desc_list->len);
+	set_receive_buf_queue_pointer(gmac, queue);
+}
+
+/*
+ * The receiver can stop after a "buffer not available" event (RXUBR), in
+ * particular one in the middle of a frame: either it waits on the first
+ * descriptor of the frame it gave up, which the driver holds until the frame
+ * completes, or reception stays enabled with free descriptors but no frame is
+ * received, or even counted, until it is restarted. A queue is taken as
+ * stalled when it reported RXUBR in the period before the previous check and
+ * has given no descriptor back since. Only queue 0 has a readable current
+ * descriptor pointer, so the same test is used for all the queues.
+ *
+ * Disabling reception does not move the queue pointers, and the priority
+ * queues' pointers cannot be read: the receiver is restarted with all the
+ * rings reset, which writing the base addresses while reception is disabled
+ * does.
  */
 static void rx_check_work_handler(struct k_work *work)
 {
@@ -1798,42 +1834,51 @@ static void rx_check_work_handler(struct k_work *work)
 		CONTAINER_OF(dwork, struct eth_sam_dev_data, rx_check_work);
 	const struct device *dev = net_if_get_device(dev_data->iface);
 	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
-	struct gmac_desc *desc;
-	bool restarted = false;
+	struct gmac_queue *queue;
+	uint32_t stalled = 0U;
 	unsigned int key;
-	uint32_t rbqb;
+	int i;
 
 	key = irq_lock();
 
-	rbqb = gmac->GMAC_RBQB;
-	desc = (struct gmac_desc *)(rbqb & GMAC_RBQB_ADDR_Msk);
-
-	if (dev_data->rx_check_armed && (rbqb == dev_data->rx_check_rbqb) &&
-	    ((desc->w0 & GMAC_RXW0_OWNERSHIP) == 0U) &&
-	    ((gmac->GMAC_NCR & GMAC_NCR_RXEN) != 0U)) {
-		gmac->GMAC_NCR &= ~GMAC_NCR_RXEN;
-		gmac->GMAC_NCR |= GMAC_NCR_RXEN;
-		dev_data->rx_restart_count++;
-		restarted = true;
+	for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+		queue = &dev_data->queue_list[i];
+		if (queue->rx_check_armed && queue->rx_released == queue->rx_check_released) {
+			stalled |= BIT(i);
+		}
 	}
 
-	dev_data->rx_check_armed = false;
-	if ((gmac->GMAC_RSR & GMAC_RSR_BNA) != 0U) {
+	if (stalled != 0U) {
+		gmac->GMAC_NCR &= ~GMAC_NCR_RXEN;
+		for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+			queue = &dev_data->queue_list[i];
+			eth_rx(gmac, queue, false);
+			rx_queue_reset(gmac, queue);
+		}
 		/* Write one to clear */
 		gmac->GMAC_RSR = GMAC_RSR_BNA;
-		dev_data->rx_check_armed = true;
-		dev_data->rx_check_rbqb = rbqb;
-		/* Backstop: give back whatever the GMAC waits on */
-		eth_rx(gmac, &dev_data->queue_list[GMAC_QUE_0], true);
+		gmac->GMAC_NCR |= GMAC_NCR_RXEN;
+		dev_data->rx_restart_count++;
+	} else {
+		/* Backstop: take whatever is complete */
+		for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+			queue = &dev_data->queue_list[i];
+			eth_rx(gmac, queue, queue->rx_check_armed);
+		}
+	}
+
+	for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+		queue = &dev_data->queue_list[i];
+		queue->rx_check_armed = queue->rx_bna;
+		queue->rx_bna = false;
+		queue->rx_check_released = queue->rx_released;
 	}
 
 	irq_unlock(key);
 
-	if (restarted) {
-		LOG_WRN("%s receiver stalled, restarted (%u, %u RX errors, %u RX drops)",
-			dev->name, dev_data->rx_restart_count,
-			dev_data->queue_list[GMAC_QUE_0].err_rx_count,
-			dev_data->queue_list[GMAC_QUE_0].err_rx_frames_dropped);
+	if (stalled != 0U) {
+		LOG_WRN("%s receiver stalled (queues 0x%x), restarted (%u)",
+			dev->name, stalled, dev_data->rx_restart_count);
 	}
 
 	(void)k_work_reschedule(&dev_data->rx_check_work,
@@ -1859,7 +1904,10 @@ static void phy_link_state_changed(const struct device *pdev,
 		link_configure((Gmac *)DEVICE_MMIO_GET(dev), state->speed);
 
 		if (CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS > 0) {
-			dev_data->rx_check_armed = false;
+			for (int i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+				dev_data->queue_list[i].rx_bna = false;
+				dev_data->queue_list[i].rx_check_armed = false;
+			}
 			(void)k_work_reschedule(&dev_data->rx_check_work,
 						K_MSEC(CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS));
 		}
