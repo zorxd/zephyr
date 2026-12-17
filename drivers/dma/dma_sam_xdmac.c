@@ -25,7 +25,40 @@
 #include <zephyr/irq.h>
 LOG_MODULE_REGISTER(dma_sam_xdmac);
 
-#define XDMAC_INT_ERR (XDMAC_CIE_RBIE | XDMAC_CIE_WBIE | XDMAC_CIE_ROIE)
+/*
+ * The Atmel headers name the XDMAC register block Xdmac and its single-bit
+ * masks after the bit; the Microchip headers (PIC32CZ CA70) use
+ * xdmac_registers_t and a _Msk suffix.
+ */
+#ifdef XDMAC_REGS
+typedef xdmac_registers_t sam_xdmac_regs_t;
+#define SAM_XDMAC_CIE_BIE  XDMAC_CIE_BIE_Msk
+#define SAM_XDMAC_CIE_LIE  XDMAC_CIE_LIE_Msk
+#define SAM_XDMAC_CIE_RBIE XDMAC_CIE_RBIE_Msk
+#define SAM_XDMAC_CIE_ROIE XDMAC_CIE_ROIE_Msk
+#define SAM_XDMAC_CIE_WBIE XDMAC_CIE_WBIE_Msk
+#define SAM_XDMAC_CNDC_NDE XDMAC_CNDC_NDE_Msk
+#define SAM_XDMAC_GD_DI0   XDMAC_GD_DI0_Msk
+#define SAM_XDMAC_GE_EN0   XDMAC_GE_EN0_Msk
+#define SAM_XDMAC_GID_ID0  XDMAC_GID_ID0_Msk
+#define SAM_XDMAC_GIE_IE0  XDMAC_GIE_IE0_Msk
+#define SAM_XDMAC_GS_ST0   XDMAC_GS_ST0_Msk
+#else
+typedef Xdmac sam_xdmac_regs_t;
+#define SAM_XDMAC_CIE_BIE  XDMAC_CIE_BIE
+#define SAM_XDMAC_CIE_LIE  XDMAC_CIE_LIE
+#define SAM_XDMAC_CIE_RBIE XDMAC_CIE_RBIE
+#define SAM_XDMAC_CIE_ROIE XDMAC_CIE_ROIE
+#define SAM_XDMAC_CIE_WBIE XDMAC_CIE_WBIE
+#define SAM_XDMAC_CNDC_NDE XDMAC_CNDC_NDE
+#define SAM_XDMAC_GD_DI0   XDMAC_GD_DI0
+#define SAM_XDMAC_GE_EN0   XDMAC_GE_EN0
+#define SAM_XDMAC_GID_ID0  XDMAC_GID_ID0
+#define SAM_XDMAC_GIE_IE0  XDMAC_GIE_IE0
+#define SAM_XDMAC_GS_ST0   XDMAC_GS_ST0
+#endif
+
+#define XDMAC_INT_ERR (SAM_XDMAC_CIE_RBIE | SAM_XDMAC_CIE_WBIE | SAM_XDMAC_CIE_ROIE)
 #define DMA_CHANNELS_MAX 31
 
 enum dma_state {
@@ -45,7 +78,7 @@ struct sam_xdmac_channel_cfg {
 
 /* Device constant configuration parameters */
 struct sam_xdmac_dev_cfg {
-	Xdmac *regs;
+	sam_xdmac_regs_t *regs;
 	void (*irq_config)(void);
 	const struct atmel_sam_pmc_config clock_cfg;
 	uint8_t irq_id;
@@ -63,7 +96,7 @@ static void sam_xdmac_isr(const struct device *dev)
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = dev_cfg->regs;
+	sam_xdmac_regs_t * const xdmac = dev_cfg->regs;
 	struct sam_xdmac_channel_cfg *channel_cfg;
 	uint32_t isr_status;
 	uint32_t err;
@@ -90,6 +123,78 @@ static void sam_xdmac_isr(const struct device *dev)
 	}
 }
 
+#if (defined(CONFIG_SOC_SERIES_SAMX7X) || defined(CONFIG_SOC_SERIES_PIC32CZ_CA70)) && \
+	DT_NODE_EXISTS(DT_NODELABEL(sram0))
+/*
+ * The internal SRAM has two bus matrix ports. Interface 0 reaches one of them,
+ * shared only with the ICM. Interface 1 reaches the other one, shared with the
+ * GMAC, USB, ISI, MediaLB and CAN DMA, and is the only interface to the
+ * peripherals and to the internal flash. The memory side of a peripheral
+ * transfer in SRAM goes through interface 0, so that the other DMA hosts do
+ * not delay it: a late read of a receive holding register loses data.
+ */
+static bool sam_xdmac_in_sram(uint32_t addr)
+{
+	return (addr >= DT_REG_ADDR(DT_NODELABEL(sram0))) &&
+	       ((addr - DT_REG_ADDR(DT_NODELABEL(sram0))) < DT_REG_SIZE(DT_NODELABEL(sram0)));
+}
+
+/* Bus interfaces for a channel configured with cc, from the transfer addresses */
+static uint32_t sam_xdmac_cc_if(uint32_t cc, uint32_t src, uint32_t dst)
+{
+	uint32_t cc_if = XDMAC_CC_SIF_AHB_IF1 | XDMAC_CC_DIF_AHB_IF1;
+
+	if ((cc & XDMAC_CC_TYPE_Msk) != XDMAC_CC_TYPE_PER_TRAN) {
+		/* Memory to memory */
+	} else if ((cc & XDMAC_CC_DSYNC_Msk) == XDMAC_CC_DSYNC_PER2MEM) {
+		if (sam_xdmac_in_sram(dst)) {
+			cc_if = XDMAC_CC_SIF_AHB_IF1 | XDMAC_CC_DIF_AHB_IF0;
+		}
+	} else if (sam_xdmac_in_sram(src)) {
+		cc_if = XDMAC_CC_SIF_AHB_IF0 | XDMAC_CC_DIF_AHB_IF1;
+	} else {
+		/* Memory outside the SRAM */
+	}
+
+	return cc_if;
+}
+
+static void sam_xdmac_update_if(const struct device *dev, uint32_t channel, uint32_t src,
+				uint32_t dst)
+{
+	const struct sam_xdmac_dev_cfg *const dev_cfg = dev->config;
+	uint32_t cc = dev_cfg->regs->XDMAC_CHID[channel].XDMAC_CC;
+
+	cc &= ~(XDMAC_CC_SIF_Msk | XDMAC_CC_DIF_Msk);
+	dev_cfg->regs->XDMAC_CHID[channel].XDMAC_CC = cc | sam_xdmac_cc_if(cc, src, dst);
+}
+#else
+static uint32_t sam_xdmac_cc_if(uint32_t cc, uint32_t src, uint32_t dst)
+{
+	ARG_UNUSED(cc);
+	ARG_UNUSED(src);
+	ARG_UNUSED(dst);
+
+	return 0U
+#ifdef XDMAC_CC_SIF_AHB_IF1
+	       | XDMAC_CC_SIF_AHB_IF1
+#endif
+#ifdef XDMAC_CC_DIF_AHB_IF1
+	       | XDMAC_CC_DIF_AHB_IF1
+#endif
+		;
+}
+
+static void sam_xdmac_update_if(const struct device *dev, uint32_t channel, uint32_t src,
+				uint32_t dst)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(channel);
+	ARG_UNUSED(src);
+	ARG_UNUSED(dst);
+}
+#endif
+
 int sam_xdmac_channel_configure(const struct device *dev, uint32_t channel,
 				struct sam_xdmac_channel_config *param)
 {
@@ -97,7 +202,7 @@ int sam_xdmac_channel_configure(const struct device *dev, uint32_t channel,
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = dev_cfg->regs;
+	sam_xdmac_regs_t * const xdmac = dev_cfg->regs;
 
 	if (channel >= channel_num) {
 		LOG_ERR("Channel %d out of range", channel);
@@ -105,7 +210,7 @@ int sam_xdmac_channel_configure(const struct device *dev, uint32_t channel,
 	}
 
 	/* Check if the channel is enabled */
-	if (xdmac->XDMAC_GS & (XDMAC_GS_ST0 << channel)) {
+	if (xdmac->XDMAC_GS & (SAM_XDMAC_GS_ST0 << channel)) {
 		return -EBUSY;
 	}
 
@@ -143,7 +248,7 @@ int sam_xdmac_transfer_configure(const struct device *dev, uint32_t channel,
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = dev_cfg->regs;
+	sam_xdmac_regs_t * const xdmac = dev_cfg->regs;
 
 	if (channel >= channel_num) {
 		LOG_ERR("Channel %d out of range", channel);
@@ -151,7 +256,7 @@ int sam_xdmac_transfer_configure(const struct device *dev, uint32_t channel,
 	}
 
 	/* Check if the channel is enabled */
-	if (xdmac->XDMAC_GS & (XDMAC_GS_ST0 << channel)) {
+	if (xdmac->XDMAC_GS & (SAM_XDMAC_GS_ST0 << channel)) {
 		return -EBUSY;
 	}
 
@@ -166,7 +271,7 @@ int sam_xdmac_transfer_configure(const struct device *dev, uint32_t channel,
 	/* Set destination address */
 	xdmac->XDMAC_CHID[channel].XDMAC_CDA = param->da;
 
-	if ((param->ndc & XDMAC_CNDC_NDE) == XDMAC_CNDC_NDE_DSCR_FETCH_DIS) {
+	if ((param->ndc & SAM_XDMAC_CNDC_NDE) == XDMAC_CNDC_NDE_DSCR_FETCH_DIS) {
 		/*
 		 * Linked List is disabled, configure additional transfer
 		 * parameters.
@@ -285,19 +390,14 @@ static int sam_xdmac_config(const struct device *dev, uint32_t channel,
 		return -EINVAL;
 	}
 
-	channel_cfg.cfg |= XDMAC_CC_DWIDTH(data_size) |
-#ifdef XDMAC_CC_SIF_AHB_IF1
-			   XDMAC_CC_SIF_AHB_IF1 |
-#endif
-#ifdef XDMAC_CC_DIF_AHB_IF1
-			   XDMAC_CC_DIF_AHB_IF1 |
-#endif
-			   XDMAC_CC_PERID(cfg->dma_slot);
+	channel_cfg.cfg |= XDMAC_CC_DWIDTH(data_size) | XDMAC_CC_PERID(cfg->dma_slot);
+	channel_cfg.cfg |= sam_xdmac_cc_if(channel_cfg.cfg, cfg->head_block->source_address,
+					   cfg->head_block->dest_address);
 	channel_cfg.ds_msp = 0U;
 	channel_cfg.sus = 0U;
 	channel_cfg.dus = 0U;
 	channel_cfg.cie =
-		  (cfg->complete_callback_en ? XDMAC_CIE_BIE : XDMAC_CIE_LIE)
+		  (cfg->complete_callback_en ? SAM_XDMAC_CIE_BIE : SAM_XDMAC_CIE_LIE)
 		| (cfg->error_callback_dis ? 0 : XDMAC_INT_ERR);
 
 	ret = sam_xdmac_channel_configure(dev, channel, &channel_cfg);
@@ -327,8 +427,17 @@ static int sam_xdmac_transfer_reload(const struct device *dev, uint32_t channel,
 		.da = dst,
 		.ublen = size >> dev_data->dma_channels[channel].data_size,
 	};
+	int ret;
 
-	return sam_xdmac_transfer_configure(dev, channel, &transfer_cfg);
+	ret = sam_xdmac_transfer_configure(dev, channel, &transfer_cfg);
+	if (ret < 0) {
+		return ret;
+	}
+
+	/* The new buffers may need other bus interfaces */
+	sam_xdmac_update_if(dev, channel, src, dst);
+
+	return 0;
 }
 
 int sam_xdmac_transfer_start(const struct device *dev, uint32_t channel)
@@ -337,7 +446,7 @@ int sam_xdmac_transfer_start(const struct device *dev, uint32_t channel)
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = config->regs;
+	sam_xdmac_regs_t * const xdmac = config->regs;
 
 	if (channel >= channel_num) {
 		LOG_ERR("Channel %d out of range", channel);
@@ -351,17 +460,22 @@ int sam_xdmac_transfer_start(const struct device *dev, uint32_t channel)
 	}
 
 	/* Check if the channel is enabled */
-	if (xdmac->XDMAC_GS & (XDMAC_GS_ST0 << channel)) {
+	if (xdmac->XDMAC_GS & (SAM_XDMAC_GS_ST0 << channel)) {
 		LOG_DBG("Channel %d already enabled", channel);
 		return -EBUSY;
 	}
 
-	/* Enable channel interrupt */
-	xdmac->XDMAC_GIE = XDMAC_GIE_IE0 << channel;
-	/* Enable channel */
-	xdmac->XDMAC_GE = XDMAC_GE_EN0 << channel;
-
+	/*
+	 * Before enabling the channel: a short transfer can complete, and its
+	 * interrupt set the state back to configured, before this function
+	 * resumes.
+	 */
 	dev_data->dma_channels[channel].state = DMA_STATE_RUNNING;
+
+	/* Enable channel interrupt */
+	xdmac->XDMAC_GIE = SAM_XDMAC_GIE_IE0 << channel;
+	/* Enable channel */
+	xdmac->XDMAC_GE = SAM_XDMAC_GE_EN0 << channel;
 
 	return 0;
 }
@@ -372,7 +486,7 @@ int sam_xdmac_transfer_stop(const struct device *dev, uint32_t channel)
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = config->regs;
+	sam_xdmac_regs_t * const xdmac = config->regs;
 
 	if (channel >= channel_num) {
 		LOG_ERR("Channel %d out of range", channel);
@@ -384,15 +498,15 @@ int sam_xdmac_transfer_stop(const struct device *dev, uint32_t channel)
 		return -EINVAL;
 	}
 
-	/* Check if the channel is enabled */
-	if (!(xdmac->XDMAC_GS & (XDMAC_GS_ST0 << channel))) {
-		return 0;
-	}
+	/*
+	 * Also for a channel that already completed: its interrupt may still be
+	 * pending, and its state is only reset here or by that interrupt.
+	 */
 
 	/* Disable channel */
-	xdmac->XDMAC_GD = XDMAC_GD_DI0 << channel;
+	xdmac->XDMAC_GD = SAM_XDMAC_GD_DI0 << channel;
 	/* Disable channel interrupt */
-	xdmac->XDMAC_GID = XDMAC_GID_ID0 << channel;
+	xdmac->XDMAC_GID = SAM_XDMAC_GID_ID0 << channel;
 	/* Disable all channel interrupts */
 	xdmac->XDMAC_CHID[channel].XDMAC_CID = 0xFF;
 	/* Clear the pending Interrupt Status bit(s) */
@@ -408,7 +522,7 @@ static int sam_xdmac_initialize(const struct device *dev)
 	const struct sam_xdmac_dev_cfg *const dev_cfg = dev->config;
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 
-	Xdmac * const xdmac = dev_cfg->regs;
+	sam_xdmac_regs_t * const xdmac = dev_cfg->regs;
 
 	dev_data->dma_ctx.dma_channels = FIELD_GET(XDMAC_GTYPE_NB_CH_Msk, xdmac->XDMAC_GTYPE) + 1;
 	if (dev_data->dma_ctx.dma_channels > DMA_CHANNELS_MAX + 1) {
@@ -442,7 +556,7 @@ static int xdmac_suspend(const struct device *dev, uint32_t channel)
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = config->regs;
+	sam_xdmac_regs_t * const xdmac = config->regs;
 
 	if (channel >= channel_num) {
 		LOG_ERR("Channel %d out of range", channel);
@@ -464,7 +578,7 @@ static int xdmac_suspend(const struct device *dev, uint32_t channel)
 		return -EINVAL;
 	}
 
-#if defined(CONFIG_SOC_SERIES_SAMX7X)
+#if defined(CONFIG_SOC_SERIES_SAMX7X) || defined(CONFIG_SOC_SERIES_PIC32CZ_CA70)
 	if (xdmac->XDMAC_GRS & BIT(channel) || xdmac->XDMAC_GWS & BIT(channel)) {
 #elif defined(CONFIG_SOC_SERIES_SAMA7G5)
 	if (xdmac->XDMAC_GRSS & BIT(channel) || xdmac->XDMAC_GWSS & BIT(channel)) {
@@ -488,7 +602,7 @@ static int xdmac_resume(const struct device *dev, uint32_t channel)
 	struct sam_xdmac_dev_data *const dev_data = dev->data;
 	uint32_t channel_num = dev_data->dma_ctx.dma_channels;
 
-	Xdmac * const xdmac = config->regs;
+	sam_xdmac_regs_t * const xdmac = config->regs;
 
 	if (channel >= channel_num) {
 		LOG_ERR("Channel %d out of range", channel);
@@ -510,7 +624,7 @@ static int xdmac_resume(const struct device *dev, uint32_t channel)
 		return -EINVAL;
 	}
 
-#if defined(CONFIG_SOC_SERIES_SAMX7X)
+#if defined(CONFIG_SOC_SERIES_SAMX7X) || defined(CONFIG_SOC_SERIES_PIC32CZ_CA70)
 	if (!(xdmac->XDMAC_GRS & BIT(channel) || xdmac->XDMAC_GWS & BIT(channel))) {
 #elif defined(CONFIG_SOC_SERIES_SAMA7G5)
 	if (!(xdmac->XDMAC_GRSS & BIT(channel) || xdmac->XDMAC_GWSS & BIT(channel))) {
@@ -533,7 +647,7 @@ static int sam_xdmac_get_status(const struct device *dev, uint32_t channel,
 {
 	const struct sam_xdmac_dev_cfg *const dev_cfg = dev->config;
 
-	Xdmac * const xdmac = dev_cfg->regs;
+	sam_xdmac_regs_t * const xdmac = dev_cfg->regs;
 	uint32_t chan_cfg = xdmac->XDMAC_CHID[channel].XDMAC_CC;
 	uint32_t ublen = xdmac->XDMAC_CHID[channel].XDMAC_CUBC;
 
@@ -570,7 +684,7 @@ static DEVICE_API(dma, sam_xdmac_driver_api) = {
 	}									\
 										\
 	static const struct sam_xdmac_dev_cfg dma##n##_config = {		\
-		.regs = (Xdmac *)DT_INST_REG_ADDR(n),				\
+		.regs = (sam_xdmac_regs_t *)DT_INST_REG_ADDR(n),				\
 		.irq_config = dma##n##_irq_config,				\
 		.clock_cfg = SAM_DT_INST_CLOCK_PMC_CFG(n),			\
 		.irq_id = DT_INST_IRQN(n),					\
