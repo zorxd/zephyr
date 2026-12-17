@@ -1,0 +1,47 @@
+# What goes into zorxd/zephyr main, merged in this order onto upstream main.
+#
+#   pr <number>               an upstream PR (yours or someone else's), fetched as refs/pr/<number>
+#   topic <branch> [deps...]  a local branch with work that has no PR yet; the deps are what
+#                             "rebuild.sh refresh <branch>" puts under its own commits
+#                             (pr:<number> or a branch name)
+#
+# Delete a line when its PR is merged upstream ("rebuild.sh status" tells you) or abandoned.
+# When a topic gets a PR, replace its "topic" line with a "pr" line.
+
+# Other people's PRs
+pr 124535   # drivers: ethernet: sam_gmac: fix RMII selection on SAM E70/V71
+pr 125995   # drivers: usb: udc_sam0: register definitions header, use on PIC32CX (USB node)
+pr 126995   # dfu: img_util: flash_img: scramble the trailer only once
+
+# My PRs
+pr 125849   # soc: microchip: pic32cz_ca: add PIC32CZ CA70 and the PIC32CZ CA70 Curiosity Ultra
+pr 125827   # drivers: flash: microchip: fix nvmctrl g1 user row write
+pr 125848   # drivers: flash: sam: write the latch buffer at the flash address
+pr 125922   # drivers: gpio: sam, sam0: update outputs without read-modify-write
+pr 125923   # drivers: gpio: microchip: update outputs through PORT_OUTSET/PORT_OUTCLR
+pr 125924   # drivers: intc: mchp_eic_g1: allow reconfiguring an enabled line
+pr 125970   # drivers: i2c: sam_twihs: send short writes before a read as IADR
+pr 126049   # drivers: spi: add an Atmel SAM QSPI driver in SPI mode
+pr 125917   # soc: microchip: pic32cx_sg: add power management support
+pr 125877   # drivers: can: sam0: add PIC32CX SG support
+pr 126655   # drivers: spi: add a Microchip G1 QSPI driver in SPI mode
+pr 126714   # drivers: dma: dmac_g1: keep the SRAM quality of service
+pr 126668   # drivers: dma: sam_xdmac: SRAM on interface 0 and channel state race fix
+pr 126667   # drivers: ethernet: sam_gmac: RX cache coherency and TX completion fixes
+pr 126718   # drivers: usb: udc: sam_usbhs: keep OUT packets received between buffers
+pr 126623   # drivers: flash: microchip: fix nvmctrl g1 error status and locking
+pr 126622   # drivers: ethernet: mchp_gmac_g1: fix RX ring stall on partial frames
+pr 126620   # drivers: rtc: sam0: use a leap year as the reference year
+pr 126650   # drivers: flash: mspi_nor: support requires-ulbpr
+pr 126654   # drivers: flash: spi_nor: set WEL before ULBPR
+pr 126665   # drivers: spi: sercom_g1, sam, sam0: never exceed the requested SCK frequency
+pr 127443   # drivers: i2c: mchp_sercom_g1: fix timeouts, DMA NACKs and Fast-mode timing
+pr 127444   # drivers: i2c: mchp_sercom_g1: add bus recovery through GPIO
+pr 127505   # drivers: ethernet: sam_gmac: fix RX on the priority queues
+
+# My work without a PR yet
+topic topic/sam0-fixes
+topic topic/mchp-g1-fixes
+topic topic/sam-gmac-rx-stall      pr:127505
+topic topic/pic32cz-ca70-periph    pr:125849 pr:125848 pr:125970 pr:126049 pr:126665 pr:126668
+topic topic/mspi-sam-qspi          topic/pic32cz-ca70-periph
