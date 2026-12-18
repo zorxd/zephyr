@@ -251,10 +251,18 @@ struct gmac_queue {
 
 	/** Number of RX frames dropped by the driver */
 	volatile uint32_t err_rx_frames_dropped;
-	/** Number of times receive queue was flushed */
-	volatile uint32_t err_rx_flushed_count;
+	/** Number of RX error interrupts (buffer not available, overrun) */
+	volatile uint32_t err_rx_count;
 	/** Number of times transmit queue was flushed */
 	volatile uint32_t err_tx_flushed_count;
+	/** RX descriptors given back to the GMAC, for the stall check */
+	uint32_t rx_released;
+	/** rx_released at the last stall check */
+	uint32_t rx_check_released;
+	/** "Buffer not available" (RXUBR) seen since the last stall check */
+	volatile bool rx_bna;
+	/** RXUBR was seen in the period before the last stall check */
+	bool rx_check_armed;
 
 	enum queue_idx que_idx;
 };
@@ -285,6 +293,10 @@ struct eth_sam_dev_data {
 	uint8_t mac_addr[6];
 	bool link_up;
 	struct gmac_queue queue_list[GMAC_QUEUE_NUM];
+	/** Receiver stall check */
+	struct k_work_delayable rx_check_work;
+	/** Number of receiver restarts */
+	uint32_t rx_restart_count;
 };
 
 #endif /* ZEPHYR_DRIVERS_ETHERNET_ETH_SAM_GMAC_PRIV_H_ */
