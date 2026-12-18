@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+identifier: pic32cz_ca70_cult
+name: PIC32CZ CA70 Curiosity Ultra
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+flash: 2048
+ram: 512
+supported:
+  - can
+  - clock_control
+  - dma
+  - eeprom
+  - entropy
+  - flash
+  - gpio
+  - hwinfo
+  - i2c
+  - netif:eth
+  - pinctrl
+  - rtc
+  - spi
+  - uart
+  - watchdog
+vendor: microchip
