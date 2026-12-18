@@ -11,7 +11,6 @@
 # Other people's PRs
 pr 124535   # drivers: ethernet: sam_gmac: fix RMII selection on SAM E70/V71
 pr 125995   # drivers: usb: udc_sam0: register definitions header, use on PIC32CX (USB node)
-pr 126995   # dfu: img_util: flash_img: scramble the trailer only once
 
 # My PRs
 pr 125849   # soc: microchip: pic32cz_ca: add PIC32CZ CA70 and the PIC32CZ CA70 Curiosity Ultra
