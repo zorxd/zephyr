@@ -394,6 +394,9 @@ i2c0: &sercom6 {
 	phy: ethernet-phy@0 {
 		compatible = "ethernet-phy";
 		reg = <0>;
+		reset-gpios = <&portc 18 GPIO_ACTIVE_LOW>;
+		reset-assert-us = <25000>;
+		reset-deassert-us = <10000>;
 		status = "okay";
 	};
 };
