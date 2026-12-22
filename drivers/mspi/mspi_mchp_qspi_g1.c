@@ -3023,15 +3023,33 @@ static int mspi_check_memory_bounds(const struct mspi_sam_qspi_data *data,
 }
 #endif
 
+/* Block that the compiler can copy with LDM and STM */
+struct qspi_burst {
+	uint32_t w[8];
+};
+
 /*
  * 32-bit memcpy.
  *
  * This function copies memory in 32-bit chunks. Takes dest (pointer to
  * destination memory), src (pointer to source memory), and len (length
  * of data to copy in number of 32-bit words).
+ *
+ * Word-aligned buffers are copied 8 words at a time, as a structure: the
+ * compiler copies it with LDM and STM, also with -Os. These fault on unaligned
+ * addresses, so other buffers are copied one word at a time.
  */
 static void qspi_memcpy_32bit(uint32_t *dest, uint32_t *src, uint32_t len)
 {
+	if (IS_PTR_ALIGNED(dest, uint32_t) && IS_PTR_ALIGNED(src, uint32_t)) {
+		while (len >= 8U) {
+			*(struct qspi_burst *)dest = *(struct qspi_burst *)src;
+			dest += 8;
+			src += 8;
+			len -= 8U;
+		}
+	}
+
 	while (len > 0) {
 		*dest = *src;
 		dest++;
