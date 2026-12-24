@@ -26,6 +26,7 @@ struct gpio_sam_config {
 	struct gpio_driver_config common;
 	Pio *regs;
 	config_func_t config_func;
+	unsigned int irq;
 
 	const struct atmel_sam_pmc_config clock_cfg;
 };
@@ -34,6 +35,9 @@ struct gpio_sam_runtime {
 	/* gpio_driver_data needs to be first */
 	struct gpio_driver_data common;
 	sys_slist_t cb;
+	struct k_spinlock lock;
+	/* Interrupts read from PIO_ISR but not handled yet */
+	uint32_t pending;
 };
 
 #define GPIO_SAM_ALL_PINS    0xFFFFFFFF
@@ -217,7 +221,9 @@ static int gpio_sam_port_interrupt_configure(const struct device *dev,
 					     enum gpio_int_trig trig)
 {
 	const struct gpio_sam_config * const cfg = dev->config;
+	struct gpio_sam_runtime *context = dev->data;
 	Pio * const pio = cfg->regs;
+	k_spinlock_key_t key;
 
 	/* Disable the interrupt. */
 	pio->PIO_IDR = mask;
@@ -251,10 +257,21 @@ static int gpio_sam_port_interrupt_configure(const struct device *dev,
 	}
 
 	if (mode != GPIO_INT_MODE_DISABLED) {
-		/* Clear any pending interrupts */
-		(void)pio->PIO_ISR;
+		key = k_spin_lock(&context->lock);
+
+		/* Clear any pending interrupt of these pins. Reading PIO_ISR clears the status of
+		 * all pins, so keep the enabled interrupts of the other pins for the ISR.
+		 */
+		context->pending |= pio->PIO_ISR;
+		context->pending &= pio->PIO_IMR & ~mask;
+		if (context->pending != 0) {
+			NVIC_SetPendingIRQ(cfg->irq);
+		}
+
 		/* Enable the interrupt. */
 		pio->PIO_IER = mask;
+
+		k_spin_unlock(&context->lock, key);
 	}
 
 	return 0;
@@ -273,14 +290,21 @@ static void gpio_sam_isr(const struct device *dev)
 	const struct gpio_sam_config * const cfg = dev->config;
 	Pio * const pio = cfg->regs;
 	struct gpio_sam_runtime *context = dev->data;
+	k_spinlock_key_t key;
 	uint32_t int_stat;
+
+	key = k_spin_lock(&context->lock);
 
 	/* ISR bits are set on input level or edge changes, regardless of whether an interrupt is
 	 * actually enabled on that line. Therefore, we check whether an interrupt is actually
 	 * enabled by masking with IMR. If we didn't do this, some other enabled interrupt firing
 	 * could also result in a callback for a disabled interrupt.
 	 */
-	int_stat = pio->PIO_ISR & pio->PIO_IMR;
+	int_stat = context->pending | pio->PIO_ISR;
+	int_stat &= pio->PIO_IMR;
+	context->pending = 0;
+
+	k_spin_unlock(&context->lock, key);
 
 	gpio_fire_callbacks(&context->cb, dev, int_stat);
 }
@@ -326,6 +350,7 @@ int gpio_sam_init(const struct device *dev)
 		.regs = (Pio *)DT_INST_REG_ADDR(n),			\
 		.clock_cfg = SAM_DT_INST_CLOCK_PMC_CFG(n),		\
 		.config_func = port_##n##_sam_config_func,		\
+		.irq = DT_INST_IRQN(n),					\
 	};								\
 									\
 	static struct gpio_sam_runtime port_##n##_sam_runtime;		\
