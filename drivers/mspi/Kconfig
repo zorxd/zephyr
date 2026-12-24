@@ -77,6 +77,7 @@ source "drivers/mspi/Kconfig.mchp"
 source "drivers/mspi/Kconfig.mchp_xec"
 source "drivers/mspi/Kconfig.mspi_emul"
 source "drivers/mspi/Kconfig.nxp"
+source "drivers/mspi/Kconfig.sam_qspi"
 source "drivers/mspi/Kconfig.stm32"
 # zephyr-keep-sorted-stop
 endif # MSPI
