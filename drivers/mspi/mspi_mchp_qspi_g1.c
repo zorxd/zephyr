@@ -58,7 +58,6 @@
 #define QSPI_RX_CLOCK_BYTE		0xFF
 #define QSPI_MAX_CHANNEL_NUM		1
 #define QSPI_CMD_BYTE_SHIFT		8
-#define QSPI_DEVICE_READY_WAIT_US	150
 #define MSPI_BITS_ROUND_MASK		(BITS_PER_BYTE - 1)
 #define INSTRFRAME_CACHED_MASK		(QSPI_INSTRFRAME_WIDTH_Msk | \
 					 QSPI_INSTRFRAME_ADDRLEN_Msk | \
@@ -3024,15 +3023,33 @@ static int mspi_check_memory_bounds(const struct mspi_sam_qspi_data *data,
 }
 #endif
 
+/* Block that the compiler can copy with LDM and STM */
+struct qspi_burst {
+	uint32_t w[8];
+};
+
 /*
  * 32-bit memcpy.
  *
  * This function copies memory in 32-bit chunks. Takes dest (pointer to
  * destination memory), src (pointer to source memory), and len (length
  * of data to copy in number of 32-bit words).
+ *
+ * Word-aligned buffers are copied 8 words at a time, as a structure: the
+ * compiler copies it with LDM and STM, also with -Os. These fault on unaligned
+ * addresses, so other buffers are copied one word at a time.
  */
 static void qspi_memcpy_32bit(uint32_t *dest, uint32_t *src, uint32_t len)
 {
+	if (IS_PTR_ALIGNED(dest, uint32_t) && IS_PTR_ALIGNED(src, uint32_t)) {
+		while (len >= 8U) {
+			*(struct qspi_burst *)dest = *(struct qspi_burst *)src;
+			dest += 8;
+			src += 8;
+			len -= 8U;
+		}
+	}
+
 	while (len > 0) {
 		*dest = *src;
 		dest++;
@@ -4210,15 +4227,15 @@ static int mspi_mchp_transceive(const struct device *controller, const struct ms
 	 */
 	data->dev_id = dev_id;
 
-	/* wait for 150us for device to be ready to read/write etc.(can also be ran from app code)
-	 */
-	k_busy_wait(QSPI_DEVICE_READY_WAIT_US);
-
 	/* Clear all interrupt flags */
 	qspi_clear_all_interrupts(q);
 
-	if (((q->QSPI_STATUS & QSPI_STATUS_CSSTATUS_Msk) == 0) ||
-	    ((q->QSPI_STATUS & QSPI_STATUS_ENABLE_Msk) == 0)) {
+	/* CS can still be rising after the previous transfer. Read CSSTATUS once before the
+	 * timed wait, which is slow to start.
+	 */
+	if (((q->QSPI_STATUS & QSPI_STATUS_ENABLE_Msk) == 0) ||
+	    (!qspi_is_cs_deassert(q) &&
+	     !WAIT_FOR(qspi_is_cs_deassert(q), QSPI_CS_RISE_WAIT_US, NULL))) {
 		LOG_ERR("QSPI module not enabled or CS line not de-asserted");
 		gpio_cs_deassert(controller, data->active_dev_idx);
 		k_sem_give(&data->ctx.lock);
