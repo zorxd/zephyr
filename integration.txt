@@ -39,6 +39,7 @@ pr 127505   # drivers: ethernet: sam_gmac: fix RX on the priority queues
 # My work without a PR yet
 topic topic/sam0-fixes
 topic topic/mchp-g1-fixes
+topic boards-pic32cx-sg-phy-reset   # LAN8720A nRST on PC18, SG41 + SG61
 topic topic/sam-gmac-rx-stall      pr:127505
 topic topic/pic32cz-ca70-periph    pr:125849 pr:125848 pr:125970 pr:126049 pr:126665 pr:126668
 topic topic/mspi-sam-qspi          topic/pic32cz-ca70-periph
