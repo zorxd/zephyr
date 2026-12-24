@@ -17,11 +17,9 @@ pr 125849   # soc: microchip: pic32cz_ca: add PIC32CZ CA70 and the PIC32CZ CA70 
 pr 125827   # drivers: flash: microchip: fix nvmctrl g1 user row write
 pr 125848   # drivers: flash: sam: write the latch buffer at the flash address
 pr 125922   # drivers: gpio: sam, sam0: update outputs without read-modify-write
-pr 125923   # drivers: gpio: microchip: update outputs through PORT_OUTSET/PORT_OUTCLR
 pr 125924   # drivers: intc: mchp_eic_g1: allow reconfiguring an enabled line
 pr 125970   # drivers: i2c: sam_twihs: send short writes before a read as IADR
 pr 126049   # drivers: spi: add an Atmel SAM QSPI driver in SPI mode
-pr 125917   # soc: microchip: pic32cx_sg: add power management support
 pr 125877   # drivers: can: sam0: add PIC32CX SG support
 pr 126655   # drivers: spi: add a Microchip G1 QSPI driver in SPI mode
 pr 126714   # drivers: dma: dmac_g1: keep the SRAM quality of service
