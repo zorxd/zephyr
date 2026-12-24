@@ -9,7 +9,8 @@
 #   rebuild.sh twister           build-only check of the integration branch
 #   rebuild.sh push              force-push it to fork main, tag it integ/<date>, push the topics
 #
-# Environment: REPO, WT, UPSTREAM, FORK, BASE, BRANCH, TAG (defaults below).
+# Environment: REPO, WT, UPSTREAM, FORK, BASE, BRANCH, TAG (defaults below);
+# NO_FETCH=1 skips the fetch when one was just done.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -40,6 +41,7 @@ ref_of() {
 }
 
 fetch() {
+	[ -z "${NO_FETCH:-}" ] || return 0
 	echo "Fetching $UPSTREAM, $FORK and the PR heads..."
 	g fetch -q "$UPSTREAM"
 	g fetch -q "$FORK"
@@ -66,7 +68,11 @@ cmd_status() {
 		if [ "$kind" = pr ]; then
 			local st
 			st=$(pr_state "$name")
-			[ "$st" = OPEN ] || { echo "PR #$name is $st: remove it from integration.txt"; stale=1; }
+			case $st in
+			OPEN) ;;
+			MERGED) echo "PR #$name is MERGED: remove it from integration.txt"; stale=1 ;;
+			*) echo "PR #$name is $st, not merged: still included, remove it if abandoned" ;;
+			esac
 		else
 			g rev-parse -q --verify "refs/heads/$name" >/dev/null || { echo "topic $name: no such branch"; stale=1; continue; }
 			g merge-base --is-ancestor "$BASE" "refs/heads/$name" || echo "topic $name: not on current $BASE (refresh when convenient)"
@@ -76,7 +82,7 @@ cmd_status() {
 			done
 		fi
 	done < <(entries)
-	[ $stale = 0 ] && echo "All PRs open, all topics up to date with their deps."
+	[ $stale = 0 ] && echo "No merged PRs, all topics up to date with their deps."
 	return 0
 }
 
@@ -115,7 +121,7 @@ merge_entries() {
 		ref=$(ref_of "$( [ "$kind" = pr ] && echo "pr:$name" || echo "$name")")
 		git merge-base --is-ancestor "$ref" HEAD && continue # already in
 		if [ "$kind" = pr ]; then
-			[ "$(pr_state "$name")" = OPEN ] || { echo "skip PR #$name: not open"; continue; }
+			[ "$(pr_state "$name")" != MERGED ] || { echo "skip PR #$name: merged upstream"; continue; }
 			msg="Merge PR #$name: $(pr_title "$name")"
 		else
 			msg="Merge $name"
