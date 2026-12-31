@@ -16,7 +16,7 @@ description: |
     &pinctrl {
       uart1_default: uart1_default {
         group1 {
-          pinmux = <PA5C_UART1_URXD1>, <PA6C_UART1_UTXD1>;
+          pinmux = <PA05C_UART1_RXD>, <PA06C_UART1_TXD>;
           bias-pull-up;
         };
       };
