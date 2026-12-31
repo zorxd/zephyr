@@ -9,7 +9,7 @@
 # When a topic gets a PR, replace its "topic" line with a "pr" line.
 
 # Other people's PRs
-pr 124535   # drivers: ethernet: sam_gmac: fix RMII selection on SAM E70/V71 (closed as stale 2026-12-24, not merged: keep)
+pr 124535   # drivers: ethernet: sam_gmac: fix RMII selection on SAM E70/V71
 pr 125995   # drivers: usb: udc_sam0: register definitions header, use on PIC32CX (USB node)
 pr 121365   # drivers: mspi: microchip: Add MSPI G1 driver
 
@@ -30,7 +30,6 @@ pr 126623   # drivers: flash: microchip: fix nvmctrl g1 error status and locking
 pr 126622   # drivers: ethernet: mchp_gmac_g1: fix RX ring stall on partial frames
 pr 126620   # drivers: rtc: sam0: use a leap year as the reference year
 pr 126650   # drivers: flash: mspi_nor: support requires-ulbpr
-pr 126654   # drivers: flash: spi_nor: set WEL before ULBPR
 pr 126665   # drivers: spi: sercom_g1, sam, sam0: never exceed the requested SCK frequency
 pr 127443   # drivers: i2c: mchp_sercom_g1: fix timeouts, DMA NACKs and Fast-mode timing
 pr 127444   # drivers: i2c: mchp_sercom_g1: add bus recovery through GPIO
@@ -40,7 +39,6 @@ pr 127505   # drivers: ethernet: sam_gmac: fix RX on the priority queues
 topic topic/sam0-fixes
 topic topic/mchp-g1-fixes
 topic boards-pic32cx-sg-phy-reset   # LAN8720A nRST on PC18, SG41 + SG61
-topic topic/mspi-mchp-g1-faster   pr:121365
 topic topic/sam-gmac-rx-stall      pr:127505
 topic topic/pic32cz-ca70-periph    pr:125849 pr:125848 pr:125970 pr:126049 pr:126665 pr:126668
 topic topic/mspi-sam-qspi          topic/pic32cz-ca70-periph
