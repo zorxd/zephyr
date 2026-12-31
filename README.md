@@ -38,9 +38,10 @@ tag, not at `main`.
 
 ## Notes
 
-- `hal_microchip`: while #125849 is open the manifest uses `pull/93/head`. For a local
-  build, the module checkout in `~/zephyrproject/modules/hal/microchip` must contain the
-  CA70 pin headers (hal_microchip#93).
+- `hal_microchip`: the manifest uses the official c8e4857, which has the CA70 files
+  (`topic/pic32cz-ca70-official-hal`); upstream Zephyr still uses an older one. For a local
+  build, the module checkout in `~/zephyrproject/modules/hal/microchip` must be at that
+  revision. Drop the topic with #125849, once #127818 is merged.
 - A topic's "own commits" are its first-parent commits above upstream, without merge
   commits. Keep the dep merges at the bottom of the topic (which `refresh` does).
 - History, 2026-12-16: `main` was rebuilt from upstream by cherry-picking; the previous
