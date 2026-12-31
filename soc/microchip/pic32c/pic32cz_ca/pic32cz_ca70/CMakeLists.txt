@@ -3,6 +3,11 @@
 
 zephyr_sources(soc.c)
 
+# The HAL has the CA70 device files in its pic32cz_ca70_mc70 family
+zephyr_include_directories(
+  ${ZEPHYR_HAL_MICROCHIP_MODULE_DIR}/packs/pic32c/pic32cz_ca70_mc70/pic32cz_ca70/include
+)
+
 if(CONFIG_CLOCK_CONTROL_SAMA7G5)
   set(sam_pmc_dir ${ZEPHYR_BASE}/soc/microchip/sam/common)
 
