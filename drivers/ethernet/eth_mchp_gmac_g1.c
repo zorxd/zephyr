@@ -12,6 +12,7 @@
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/dt-bindings/ethernet/phy_connection_type.h>
 #include <zephyr/drivers/clock_control/mchp_clock_control.h>
+#include <zephyr/cache.h>
 #include <zephyr/types.h>
 #include <zephyr/sys/barrier.h>
 #include <zephyr/sys/ring_buffer.h>
@@ -19,6 +20,36 @@
 LOG_MODULE_REGISTER(eth_mchp_gmac_g1, CONFIG_ETHERNET_LOG_LEVEL);
 
 #define DT_DRV_COMPAT microchip_gmac_g1_eth
+
+/* PIC32CZ CA70: one PMC peripheral clock instead of the MCLK AHB/APB clocks. */
+#if DT_NODE_HAS_COMPAT(DT_INST_CLOCKS_CTLR(0), microchip_sam_pmc)
+#include <zephyr/drivers/clock_control/mchp_sam_pmc.h>
+#define GMAC_CLOCK_PMC 1
+#endif
+
+/*
+ * The PIC32CZ CA70 device headers (GMAC 11046) name a few registers and values
+ * differently from the SAM D5x/E5x and PIC32CX SG headers (GMAC U2005).
+ */
+#ifdef CONFIG_SOC_SERIES_PIC32CZ_CA70
+#define GMAC_NCFGR_CLK_MCK8  GMAC_NCFGR_CLK_MCK_8
+#define GMAC_NCFGR_CLK_MCK16 GMAC_NCFGR_CLK_MCK_16
+#define GMAC_NCFGR_CLK_MCK32 GMAC_NCFGR_CLK_MCK_32
+#define GMAC_NCFGR_CLK_MCK48 GMAC_NCFGR_CLK_MCK_48
+#define GMAC_NCFGR_CLK_MCK64 GMAC_NCFGR_CLK_MCK_64
+#define GMAC_NCFGR_CLK_MCK96 GMAC_NCFGR_CLK_MCK_96
+#define GMAC_RSR_RESETVALUE  0U
+#define GMAC_SA_REGS(gmac)   ((gmac)->GMAC_SA)
+#else
+#define GMAC_SA_REGS(gmac) ((gmac)->SA)
+#endif /* CONFIG_SOC_SERIES_PIC32CZ_CA70 */
+
+/* Cache line size for the DMA buffer cache maintenance on SoCs with a data cache. */
+#if defined(CONFIG_DCACHE_LINE_SIZE) && (CONFIG_DCACHE_LINE_SIZE > 0)
+#define GMAC_DCACHE_LINE_SIZE CONFIG_DCACHE_LINE_SIZE
+#else
+#define GMAC_DCACHE_LINE_SIZE 32U
+#endif
 
 #if (DT_INST_ENUM_IDX(0, phy_connection_type) == ETHERNET_PHY_CONN_TYPE_MII)
 #define GMAC_PHY_CONN_TYPE_MII_ENABLED
@@ -34,16 +65,23 @@ LOG_MODULE_REGISTER(eth_mchp_gmac_g1, CONFIG_ETHERNET_LOG_LEVEL);
 /* Memory alignment of the RX/TX Buffer Descriptor List */
 #define GMAC_DESC_ALIGNMENT 4
 
+#ifdef CONFIG_DCACHE
+BUILD_ASSERT((CONFIG_NET_BUF_ALIGNMENT % GMAC_DCACHE_LINE_SIZE) == 0 &&
+		     (CONFIG_NET_BUF_ALIGNMENT >= GMAC_DCACHE_LINE_SIZE),
+	     "Network buffers must be cache line aligned");
+#endif /* CONFIG_DCACHE */
+
 /* Total number of queues supported by GMAC hardware module */
 #define GMAC_QUEUE_NUM          DT_INST_PROP(0, num_queues)
 #define GMAC_PRIORITY_QUEUE_NUM (GMAC_QUEUE_NUM - 1)
 
 #if (GMAC_PRIORITY_QUEUE_NUM >= 1)
-BUILD_ASSERT(ARRAY_SIZE(GMAC->GMAC_TBQBAPQ) + 1 == GMAC_QUEUE_NUM,
+BUILD_ASSERT(ARRAY_SIZE(((gmac_registers_t *)0)->GMAC_TBQBAPQ) + 1 == GMAC_QUEUE_NUM,
 	     "GMAC_QUEUE_NUM doesn't match soc header");
 #endif /* (GMAC_PRIORITY_QUEUE_NUM >= 1) */
 
-#define GMAC_ACTIVE_QUEUE_NUM    (GMAC_QUEUE_NUM)
+/* Only the main queue carries traffic; the priority queues are kept idle. */
+#define GMAC_ACTIVE_QUEUE_NUM    1
 #define MAIN_QUEUE_RX_DESC_COUNT (CONFIG_ETH_MCHP_BUF_RX_COUNT + 1)
 #define MAIN_QUEUE_TX_DESC_COUNT (CONFIG_NET_BUF_TX_COUNT + 1)
 
@@ -90,7 +128,15 @@ BUILD_ASSERT(ARRAY_SIZE(GMAC->GMAC_TBQBAPQ) + 1 == GMAC_QUEUE_NUM,
 	(GMAC_IER_RCOMP_Msk | GMAC_INT_RX_ERR_BITS | GMAC_IER_TCOMP_Msk | GMAC_INT_TX_ERR_BITS |   \
 	 GMAC_IER_HRESP_Msk)
 
+#ifdef CONFIG_SOC_SERIES_PIC32CZ_CA70
+/*
+ * Use the full transmit packet buffer: with TXPBMS cleared it is halved, which
+ * leaves the main queue too little room for full size frames.
+ */
+#define GMAC_DMA_QUEUE_FLAGS GMAC_DCFGR_TXPBMS_Msk
+#else
 #define GMAC_DMA_QUEUE_FLAGS (0)
+#endif /* CONFIG_SOC_SERIES_PIC32CZ_CA70 */
 
 enum queue_idx {
 	GMAC_QUE_0, /* Main queue */
@@ -149,8 +195,13 @@ struct gmac_dev_config {
 	const struct pinctrl_dev_config *pinctrl_cfg;
 	void (*config_func)(void);
 	const struct device *phy_dev;
+#ifdef GMAC_CLOCK_PMC
+	const struct device *clock_dev;
+	struct sam_clk_cfg clock_cfg;
+#else
 	clock_control_subsys_t mclk_apb_sys;
 	clock_control_subsys_t mclk_ahb_sys;
+#endif /* GMAC_CLOCK_PMC */
 	const struct net_eth_mac_config mcfg;
 };
 
@@ -190,6 +241,52 @@ static struct gmac_desc tx_desc_que0[MAIN_QUEUE_TX_DESC_COUNT] __nocache
 
 static struct net_buf *rx_frag_list_que0[MAIN_QUEUE_RX_DESC_COUNT];
 static uint8_t tx_frag_rb_buf_que0[MAIN_QUEUE_TX_DESC_COUNT * sizeof(uintptr_t)];
+
+#if (GMAC_PRIORITY_QUEUE_NUM >= 1)
+/*
+ * Only the main queue carries traffic. Each priority queue points to a single
+ * descriptor owned by software so that its DMA channel stays idle.
+ */
+static struct gmac_desc rx_desc_idle[GMAC_PRIORITY_QUEUE_NUM] __nocache
+	__aligned(GMAC_DESC_ALIGNMENT);
+
+static struct gmac_desc tx_desc_idle[GMAC_PRIORITY_QUEUE_NUM] __nocache
+	__aligned(GMAC_DESC_ALIGNMENT);
+
+static void gmac_priority_queues_idle(gmac_registers_t *gmac_regs)
+{
+	for (int i = 0; i < GMAC_PRIORITY_QUEUE_NUM; i++) {
+		rx_desc_idle[i].addr = GMAC_RXW0_WRAP;
+		rx_desc_idle[i].status = 0U;
+		tx_desc_idle[i].addr = 0U;
+		tx_desc_idle[i].status = GMAC_TXW1_USED | GMAC_TXW1_WRAP;
+
+		gmac_regs->GMAC_RBQBAPQ[i] = (uint32_t)&rx_desc_idle[i];
+		gmac_regs->GMAC_TBQBAPQ[i] = (uint32_t)&tx_desc_idle[i];
+	}
+}
+#endif /* GMAC_PRIORITY_QUEUE_NUM >= 1 */
+
+/*
+ * Keep the data cache coherent with the GMAC DMA. The range is extended to whole
+ * cache lines; network buffers are cache line aligned when the data cache is
+ * enabled (NET_BUF_ALIGNMENT). These calls do nothing without a data cache.
+ */
+static inline void gmac_dcache_flush(const void *addr, size_t len)
+{
+	uintptr_t start = ROUND_DOWN((uintptr_t)addr, GMAC_DCACHE_LINE_SIZE);
+	uintptr_t end = ROUND_UP((uintptr_t)addr + len, GMAC_DCACHE_LINE_SIZE);
+
+	(void)sys_cache_data_flush_range((void *)start, end - start);
+}
+
+static inline void gmac_dcache_invalidate(const void *addr, size_t len)
+{
+	uintptr_t start = ROUND_DOWN((uintptr_t)addr, GMAC_DCACHE_LINE_SIZE);
+	uintptr_t end = ROUND_UP((uintptr_t)addr + len, GMAC_DCACHE_LINE_SIZE);
+
+	(void)sys_cache_data_invd_range((void *)start, end - start);
+}
 
 #define MODULO_INC(val, max)                                                                       \
 	{                                                                                          \
@@ -237,6 +334,7 @@ static int gmac_rx_descriptors_init(gmac_registers_t *gmac_regs, struct gmac_que
 			 "Misaligned RX buffer address");
 		__ASSERT(rx_buf->size == CONFIG_NET_BUF_DATA_SIZE,
 			 "Incorrect length of RX data buffer");
+		gmac_dcache_invalidate(rx_buf_addr, CONFIG_NET_BUF_DATA_SIZE);
 		rx_desc_list->buf_desc[i].addr = (uint32_t)rx_buf_addr & GMAC_RXW0_ADDR;
 		rx_desc_list->buf_desc[i].status = 0U;
 	}
@@ -303,8 +401,8 @@ static void gmac_mac_addr_set(gmac_registers_t *gmac, uint8_t index, uint8_t mac
 			       (mac_addr[1] << ETH_MCHP_SHIFT_1_BYTE) | (mac_addr[0]);
 
 	__ASSERT(index < 4, "index has to be in the range 0..3");
-	gmac->SA[index].GMAC_SAB = GMAC_SAB_ADDR(bottom_addr);
-	gmac->SA[index].GMAC_SAT = GMAC_SAT_ADDR(top_addr);
+	GMAC_SA_REGS(gmac)[index].GMAC_SAB = GMAC_SAB_ADDR(bottom_addr);
+	GMAC_SA_REGS(gmac)[index].GMAC_SAT = GMAC_SAT_ADDR(top_addr);
 }
 
 static void gmac_tx_completed(gmac_registers_t *gmac, struct gmac_queue *queue)
@@ -433,8 +531,13 @@ static int gmac_init(const struct device *dev, gmac_registers_t *gmac)
 	gmac->GMAC_HRT = UINT32_MAX;
 	gmac->GMAC_RSR = GMAC_RSR_RESETVALUE;
 
+#ifdef GMAC_CLOCK_PMC
+	retval = clock_control_get_rate(cfg->clock_dev, (clock_control_subsys_t)&cfg->clock_cfg,
+					&clk_freq_hz);
+#else
 	retval = clock_control_get_rate(DEVICE_DT_GET(DT_NODELABEL(clock)), cfg->mclk_apb_sys,
 					&clk_freq_hz);
+#endif /* GMAC_CLOCK_PMC */
 	if (retval < 0) {
 		LOG_ERR("ETH_MCHP_GET_CLOCK_FREQ Failed");
 
@@ -599,6 +702,7 @@ static struct net_pkt *gmac_extract_and_replace_buffers(struct gmac_queue *queue
 			return NULL;
 		}
 
+		gmac_dcache_invalidate(frag->data, frag_len);
 		net_buf_add(frag, frag_len);
 		if (!last_frag) {
 			net_pkt_frag_insert(rx_pkt, frag);
@@ -609,7 +713,10 @@ static struct net_pkt *gmac_extract_and_replace_buffers(struct gmac_queue *queue
 		last_frag = frag;
 		frag = new_frag;
 		rx_frag_list[tail] = frag;
+		gmac_dcache_invalidate(frag->data, CONFIG_NET_BUF_DATA_SIZE);
 		rx_desc->status = 0U;
+		/* Write the status word before giving the descriptor back to the GMAC. */
+		barrier_dmem_fence_full();
 		rx_desc->addr = ((uint32_t)frag->data & GMAC_RXW0_ADDR) |
 				(rx_desc->addr & GMAC_RXW0_WRAP);
 
@@ -789,6 +896,7 @@ static int eth_mchp_send(const struct device *dev, struct net_pkt *pkt)
 		frag_data = frag->data;
 		frag_len = frag->len;
 
+		gmac_dcache_flush(frag_data, frag_len);
 		tx_desc = &tx_desc_list->buf_desc[head];
 		tx_desc->addr = (uint32_t)frag_data;
 
@@ -898,6 +1006,14 @@ static int eth_mchp_initialize(const struct device *dev)
 
 	cfg->config_func();
 
+#ifdef GMAC_CLOCK_PMC
+	retval = clock_control_on(cfg->clock_dev, (clock_control_subsys_t)&cfg->clock_cfg);
+	if ((retval != 0) && (retval != -EALREADY)) {
+		LOG_ERR("Failed to enable the PMC clock for Ethernet: %d", retval);
+
+		return retval;
+	}
+#else
 	retval = clock_control_on(DEVICE_DT_GET(DT_NODELABEL(clock)), cfg->mclk_apb_sys);
 	if ((retval != 0) && (retval != -EALREADY)) {
 		LOG_ERR("Failed to enable the MCLK APB for Ethernet: %d", retval);
@@ -911,6 +1027,7 @@ static int eth_mchp_initialize(const struct device *dev)
 
 		return retval;
 	}
+#endif /* GMAC_CLOCK_PMC */
 
 	retval = pinctrl_apply_state(cfg->pinctrl_cfg, PINCTRL_STATE_DEFAULT);
 	if (retval != 0) {
@@ -1004,14 +1121,16 @@ static void eth_mchp_iface_init(struct net_if *iface)
 		net_if_set_link_addr(iface, mac_addr, sizeof(mac_addr), NET_LINK_ETHERNET);
 	}
 
-	for (int i = GMAC_QUE_0; i < GMAC_QUEUE_NUM; i++) {
-		result = gmac_queue_init(gmac_regs, &dev_data->queue_list[i]);
-		if (result < 0) {
-			LOG_ERR("Unable to initialize ETH queue%d", i);
+	result = gmac_queue_init(gmac_regs, &dev_data->queue_list[GMAC_QUE_0]);
+	if (result < 0) {
+		LOG_ERR("Unable to initialize ETH queue%d", GMAC_QUE_0);
 
-			return;
-		}
+		return;
 	}
+
+#if (GMAC_PRIORITY_QUEUE_NUM >= 1)
+	gmac_priority_queues_idle(gmac_regs);
+#endif /* GMAC_PRIORITY_QUEUE_NUM >= 1 */
 
 	if (device_is_ready(cfg->phy_dev)) {
 		net_if_carrier_off(iface);
@@ -1165,8 +1284,13 @@ static const struct gmac_dev_config eth_config = {
 	.pinctrl_cfg = PINCTRL_DT_INST_DEV_CONFIG_GET(0),
 	.config_func = eth_irq_config,
 	.mcfg = NET_ETH_MAC_DT_INST_CONFIG_INIT(0),
+#ifdef GMAC_CLOCK_PMC
+	.clock_dev = DEVICE_DT_GET(DT_INST_CLOCKS_CTLR(0)),
+	.clock_cfg = SAM_DT_INST_CLOCK_PMC_CFG(0),
+#else
 	.mclk_apb_sys = (void *)DT_INST_CLOCKS_CELL_BY_NAME(0, mclk_apb, subsystem),
 	.mclk_ahb_sys = (void *)DT_INST_CLOCKS_CELL_BY_NAME(0, mclk_ahb, subsystem),
+#endif /* GMAC_CLOCK_PMC */
 	.phy_dev = DEVICE_DT_GET(DT_INST_PHANDLE(0, phy_handle))};
 
 static struct gmac_dev_data eth_data;

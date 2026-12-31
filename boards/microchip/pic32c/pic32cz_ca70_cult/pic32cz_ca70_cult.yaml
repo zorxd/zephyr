@@ -10,8 +10,19 @@ toolchain:
 flash: 2048
 ram: 512
 supported:
+  - can
   - clock_control
+  - dma
+  - eeprom
+  - entropy
+  - flash
   - gpio
+  - hwinfo
+  - i2c
+  - netif:eth
   - pinctrl
+  - rtc
+  - spi
   - uart
+  - watchdog
 vendor: microchip
