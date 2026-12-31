@@ -278,7 +278,7 @@ static int priority_queue_init(Gmac *gmac, struct gmac_queue *queue)
 	gmac->GMAC_IERPQ[queue_index] = GMAC_INTPQ_EN_FLAGS;
 
 	queue->err_rx_frames_dropped = 0U;
-	queue->err_rx_flushed_count = 0U;
+	queue->err_rx_count = 0U;
 	queue->err_tx_flushed_count = 0U;
 
 	LOG_INF("ethernet@%x Queue %d activated", (uint32_t)gmac, queue->que_idx);
@@ -753,29 +753,6 @@ static void tx_error_handler(Gmac *gmac, struct gmac_queue *queue)
 }
 
 /*
- * Clean RX queue, any received data still stored in the buffers is abandoned.
- */
-static void rx_error_handler(Gmac *gmac, struct gmac_queue *queue)
-{
-	queue->err_rx_flushed_count++;
-
-	/* Stop reception */
-	gmac->GMAC_NCR &= ~GMAC_NCR_RXEN;
-
-	queue->rx_desc_list.tail = 0U;
-
-	for (int i = 0; i < queue->rx_desc_list.len; i++) {
-		queue->rx_desc_list.buf[i].w1 = 0U;
-		queue->rx_desc_list.buf[i].w0 &= ~GMAC_RXW0_OWNERSHIP;
-	}
-
-	set_receive_buf_queue_pointer(gmac, queue);
-
-	/* Restart reception */
-	gmac->GMAC_NCR |=  GMAC_NCR_RXEN;
-}
-
-/*
  * Set MCK to MDC clock divisor.
  *
  * According to 802.3 MDC should be less then 2.5 MHz.
@@ -1188,7 +1165,7 @@ static int nonpriority_queue_init(Gmac *gmac, struct gmac_queue *queue)
 	gmac->GMAC_IER = GMAC_INT_EN_FLAGS;
 
 	queue->err_rx_frames_dropped = 0U;
-	queue->err_rx_flushed_count = 0U;
+	queue->err_rx_count = 0U;
 	queue->err_tx_flushed_count = 0U;
 
 	LOG_INF("ethernet@%x Queue %d activated", (uint32_t)gmac, queue->que_idx);
@@ -1196,13 +1173,114 @@ static int nonpriority_queue_init(Gmac *gmac, struct gmac_queue *queue)
 	return 0;
 }
 
-static struct net_pkt *frame_get(struct gmac_queue *queue)
+/* Give RX descriptors back to the GMAC with the buffers they already hold */
+static void rx_desc_release(struct gmac_queue *queue, uint16_t count)
+{
+	struct gmac_desc_list *rx_desc_list = &queue->rx_desc_list;
+	struct gmac_desc *rx_desc;
+	uint16_t tail = rx_desc_list->tail;
+	uint32_t wrap;
+
+	while (count-- > 0U) {
+		rx_desc = &rx_desc_list->buf[tail];
+		rx_desc->w1 = 0U;
+		/* Status word before address word, see frame_get() */
+		barrier_dmem_fence_full();
+		wrap = (tail == rx_desc_list->len - 1U) ? GMAC_RXW0_WRAP : 0U;
+		rx_desc->w0 = (rx_desc->w0 & GMAC_RXW0_ADDR) | wrap;
+		MODULO_INC(tail, rx_desc_list->len);
+	}
+
+	rx_desc_list->tail = tail;
+	queue->rx_released += count;
+}
+
+static void rx_frame_drop(struct gmac_queue *queue, uint16_t count)
+{
+	queue->err_rx_frames_dropped++;
+	rx_desc_release(queue, count);
+}
+
+/*
+ * Find the next complete frame at the tail of the RX descriptor list and
+ * return the number of descriptors it spans, 0 if there is none yet.
+ *
+ * Fragments that can never become a valid frame are given back to the GMAC
+ * here, otherwise they would hold the ring forever: a fragment without SOF at
+ * the tail, a frame without EOF followed by a new SOF (aborted by the GMAC),
+ * a frame whose length does not match its fragments, and, once the GMAC
+ * reported "buffer not available" (bna), an incomplete frame at the tail
+ * while the GMAC waits on that very descriptor.
+ */
+static uint16_t rx_frame_find(Gmac *gmac, struct gmac_queue *queue, bool bna)
+{
+	struct gmac_desc_list *rx_desc_list = &queue->rx_desc_list;
+	const uint16_t len = rx_desc_list->len;
+	struct gmac_desc *rx_desc;
+	uint16_t count = 0U;
+	uint32_t frame_len;
+	uint32_t w1;
+
+	for (int iter = 0; (iter < 2 * len) && (count < len); iter++) {
+		rx_desc = &rx_desc_list->buf[(rx_desc_list->tail + count) % len];
+		if ((rx_desc->w0 & GMAC_RXW0_OWNERSHIP) == 0U) {
+			break;
+		}
+
+		w1 = rx_desc->w1;
+		if (count == 0U && (w1 & GMAC_RXW1_SOF) == 0U) {
+			rx_frame_drop(queue, 1U);
+			continue;
+		}
+		if (count > 0U && (w1 & GMAC_RXW1_SOF) != 0U) {
+			rx_frame_drop(queue, count);
+			count = 0U;
+			continue;
+		}
+
+		count++;
+		if ((w1 & GMAC_RXW1_EOF) != 0U) {
+			frame_len = w1 & GMAC_RXW1_LEN;
+			if (frame_len <= (count - 1U) * CONFIG_NET_BUF_DATA_SIZE ||
+			    frame_len > count * CONFIG_NET_BUF_DATA_SIZE) {
+				rx_frame_drop(queue, count);
+				count = 0U;
+				continue;
+			}
+			return count;
+		}
+	}
+
+	if (count == 0U) {
+		return 0U;
+	}
+
+	/*
+	 * Only RBQB reads back the current descriptor: RBQBAPQ returns the base
+	 * address, so an incomplete frame a priority queue waits on is left to
+	 * the stall check (rx_check_work_handler()).
+	 */
+	if (count == len ||
+	    (bna && queue->que_idx == GMAC_QUE_0 &&
+	     (gmac->GMAC_RBQB & GMAC_RBQB_ADDR_Msk) ==
+		     (uint32_t)&rx_desc_list->buf[rx_desc_list->tail])) {
+		rx_frame_drop(queue, count);
+	}
+
+	return 0U;
+}
+
+/*
+ * Take the complete frame of count descriptors found by rx_frame_find() out of
+ * the ring. The descriptors always go back to the GMAC, with new buffers when
+ * the frame is kept; NULL when there is no memory for it (frame dropped).
+ */
+static struct net_pkt *frame_get(struct gmac_queue *queue, uint16_t count)
 {
 	struct gmac_desc_list *rx_desc_list = &queue->rx_desc_list;
 	struct gmac_desc *rx_desc;
 	struct net_buf **rx_frag_list = queue->rx_frag_list;
 	struct net_pkt *rx_frame;
-	bool frame_is_complete;
 	struct net_buf *frag;
 	struct net_buf *new_frag;
 	struct net_buf *last_frag = NULL;
@@ -1212,51 +1290,20 @@ static struct net_pkt *frame_get(struct gmac_queue *queue)
 	uint16_t tail;
 	uint8_t wrap;
 
-	/* Check if there exists a complete frame in RX descriptor list */
-	tail = rx_desc_list->tail;
-	rx_desc = &rx_desc_list->buf[tail];
-	frame_is_complete = false;
-	while ((rx_desc->w0 & GMAC_RXW0_OWNERSHIP)
-		&& !frame_is_complete) {
-		frame_is_complete = (bool)(rx_desc->w1
-					   & GMAC_RXW1_EOF);
-		MODULO_INC(tail, rx_desc_list->len);
-		rx_desc = &rx_desc_list->buf[tail];
-	}
-	/* Frame which is not complete can be dropped by GMAC. Do not process
-	 * it, even partially.
-	 */
-	if (!frame_is_complete) {
+	rx_frame = net_pkt_rx_alloc(K_NO_WAIT);
+	if (rx_frame == NULL) {
+		rx_frame_drop(queue, count);
 		return NULL;
 	}
 
-	rx_frame = net_pkt_rx_alloc(K_NO_WAIT);
-
-	/* Process a frame */
 	tail = rx_desc_list->tail;
-	rx_desc = &rx_desc_list->buf[tail];
-	frame_is_complete = false;
-
-	/* TODO: Don't assume first RX fragment will have SOF (Start of frame)
-	 * bit set. If SOF bit is missing recover gracefully by dropping
-	 * invalid frame.
-	 */
-	__ASSERT(rx_desc->w1 & GMAC_RXW1_SOF,
-		 "First RX fragment is missing SOF bit");
-
-	/* TODO: We know already tail and head indexes of fragments containing
-	 * complete frame. Loop over those indexes, don't search for them
-	 * again.
-	 */
-	while ((rx_desc->w0 & GMAC_RXW0_OWNERSHIP)
-	       && !frame_is_complete) {
+	for (uint16_t i = 0U; i < count; i++) {
+		rx_desc = &rx_desc_list->buf[tail];
 		frag = rx_frag_list[tail];
-		frag_data =
-			(uint8_t *)(rx_desc->w0 & GMAC_RXW0_ADDR);
+		frag_data = (uint8_t *)(rx_desc->w0 & GMAC_RXW0_ADDR);
 		__ASSERT(frag->data == frag_data,
 			 "RX descriptor and buffer list desynchronized");
-		frame_is_complete = (bool)(rx_desc->w1 & GMAC_RXW1_EOF);
-		if (frame_is_complete) {
+		if ((rx_desc->w1 & GMAC_RXW1_EOF) != 0U) {
 			frag_len = (rx_desc->w1 & GMAC_RXW1_LEN) - frame_len;
 		} else {
 			frag_len = CONFIG_NET_BUF_DATA_SIZE;
@@ -1301,34 +1348,37 @@ static struct net_pkt *frame_get(struct gmac_queue *queue)
 		rx_desc->w0 = ((uint32_t)frag->data & GMAC_RXW0_ADDR) | wrap;
 
 		MODULO_INC(tail, rx_desc_list->len);
-		rx_desc = &rx_desc_list->buf[tail];
 	}
 
 	rx_desc_list->tail = tail;
+	queue->rx_released += count;
 	LOG_DBG("Frame complete: rx=%p, tail=%d", rx_frame, tail);
-	__ASSERT_NO_MSG(frame_is_complete);
 
 	return rx_frame;
 }
 
-static void eth_rx(struct gmac_queue *queue)
+static void eth_rx(Gmac *gmac, struct gmac_queue *queue, bool bna)
 {
 	struct eth_sam_dev_data *dev_data =
 		CONTAINER_OF(queue, struct eth_sam_dev_data,
 			     queue_list[queue->que_idx]);
 	struct net_pkt *rx_frame;
+	uint16_t count;
 #if defined(CONFIG_NET_GPTP)
-	const struct device *const dev = net_if_get_device(dev_data->iface);
-	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	struct gptp_hdr *hdr;
 #endif
 
 	/* More than one frame could have been received by GMAC, get all
-	 * complete frames stored in the GMAC RX descriptor list.
+	 * complete frames stored in the GMAC RX descriptor list. Keep going
+	 * when one is dropped for lack of memory: the GMAC raises no further
+	 * interrupt for the frames already in the ring.
 	 */
-	rx_frame = frame_get(queue);
-	while (rx_frame) {
+	while ((count = rx_frame_find(gmac, queue, bna)) > 0U) {
+		rx_frame = frame_get(queue, count);
+		if (rx_frame == NULL) {
+			continue;
+		}
+
 		LOG_DBG("ETH rx");
 
 #if defined(CONFIG_NET_GPTP)
@@ -1345,8 +1395,6 @@ static void eth_rx(struct gmac_queue *queue)
 			eth_stats_update_errors_rx(get_iface(dev_data));
 			net_pkt_unref(rx_frame);
 		}
-
-		rx_frame = frame_get(queue);
 	}
 }
 
@@ -1581,14 +1629,23 @@ static void queue0_isr(const struct device *dev)
 	tx_desc_list = &queue->tx_desc_list;
 
 	/* RX packet */
-	if (isr & GMAC_INT_RX_ERR_BITS) {
-		rx_error_handler(gmac, queue);
-	} else if (isr & GMAC_ISR_RCOMP) {
+	/*
+	 * "Used buffer descriptor read" (the ring is full, the frame is dropped)
+	 * and receive overrun need no receiver reset: the GMAC resumes as soon
+	 * as descriptors are given back, so drain the ring as for RCOMP.
+	 */
+	if (isr & (GMAC_ISR_RCOMP | GMAC_INT_RX_ERR_BITS)) {
+		if (isr & GMAC_INT_RX_ERR_BITS) {
+			queue->err_rx_count++;
+		}
+		if (isr & GMAC_IER_RXUBR) {
+			queue->rx_bna = true;
+		}
 		tail_desc = &rx_desc_list->buf[rx_desc_list->tail];
 		LOG_DBG("%s rx.w1=0x%08x, tail=%d", dev->name,
 			tail_desc->w1,
 			rx_desc_list->tail);
-		eth_rx(queue);
+		eth_rx(gmac, queue, (isr & GMAC_IER_RXUBR) != 0U);
 	}
 
 	/* TX packet */
@@ -1633,14 +1690,18 @@ static inline void priority_queue_isr(const struct device *dev,
 	tx_desc_list = &queue->tx_desc_list;
 
 	/* RX packet */
-	if (isrpq & GMAC_INTPQ_RX_ERR_BITS) {
-		rx_error_handler(gmac, queue);
-	} else if (isrpq & GMAC_ISRPQ_RCOMP) {
+	if (isrpq & (GMAC_ISRPQ_RCOMP | GMAC_INTPQ_RX_ERR_BITS)) {
+		if (isrpq & GMAC_INTPQ_RX_ERR_BITS) {
+			queue->err_rx_count++;
+		}
+		if (isrpq & GMAC_IERPQ_RXUBR) {
+			queue->rx_bna = true;
+		}
 		tail_desc = &rx_desc_list->buf[rx_desc_list->tail];
 		LOG_DBG("%s rx.w1=0x%08x, tail=%d", dev->name,
 			tail_desc->w1,
 			rx_desc_list->tail);
-		eth_rx(queue);
+		eth_rx(gmac, queue, (isrpq & GMAC_IERPQ_RXUBR) != 0U);
 	}
 
 	/* TX packet */
@@ -1741,6 +1802,100 @@ static int eth_initialize(const struct device *dev)
 	return retval;
 }
 
+/*
+ * Give all the RX descriptors of a queue back to the GMAC, with the buffers they
+ * hold, and point the GMAC at the first one. Reception must be disabled.
+ */
+static void rx_queue_reset(Gmac *gmac, struct gmac_queue *queue)
+{
+	struct gmac_desc_list *rx_desc_list = &queue->rx_desc_list;
+
+	for (int i = 0; i < rx_desc_list->len; i++) {
+		if ((rx_desc_list->buf[i].w0 & GMAC_RXW0_OWNERSHIP) != 0U) {
+			/* Incomplete frame left in the ring */
+			queue->err_rx_frames_dropped++;
+			break;
+		}
+	}
+
+	rx_desc_list->tail = 0U;
+	rx_desc_release(queue, rx_desc_list->len);
+	set_receive_buf_queue_pointer(gmac, queue);
+}
+
+/*
+ * The receiver can stop after a "buffer not available" event (RXUBR), in
+ * particular one in the middle of a frame: either it waits on the first
+ * descriptor of the frame it gave up, which the driver holds until the frame
+ * completes, or reception stays enabled with free descriptors but no frame is
+ * received, or even counted, until it is restarted. A queue is taken as
+ * stalled when it reported RXUBR in the period before the previous check and
+ * has given no descriptor back since. Only queue 0 has a readable current
+ * descriptor pointer, so the same test is used for all the queues.
+ *
+ * Disabling reception does not move the queue pointers, and the priority
+ * queues' pointers cannot be read: the receiver is restarted with all the
+ * rings reset, which writing the base addresses while reception is disabled
+ * does.
+ */
+static void rx_check_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct eth_sam_dev_data *dev_data =
+		CONTAINER_OF(dwork, struct eth_sam_dev_data, rx_check_work);
+	const struct device *dev = net_if_get_device(dev_data->iface);
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
+	struct gmac_queue *queue;
+	uint32_t stalled = 0U;
+	unsigned int key;
+	int i;
+
+	key = irq_lock();
+
+	for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+		queue = &dev_data->queue_list[i];
+		if (queue->rx_check_armed && queue->rx_released == queue->rx_check_released) {
+			stalled |= BIT(i);
+		}
+	}
+
+	if (stalled != 0U) {
+		gmac->GMAC_NCR &= ~GMAC_NCR_RXEN;
+		for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+			queue = &dev_data->queue_list[i];
+			eth_rx(gmac, queue, false);
+			rx_queue_reset(gmac, queue);
+		}
+		/* Write one to clear */
+		gmac->GMAC_RSR = GMAC_RSR_BNA;
+		gmac->GMAC_NCR |= GMAC_NCR_RXEN;
+		dev_data->rx_restart_count++;
+	} else {
+		/* Backstop: take whatever is complete */
+		for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+			queue = &dev_data->queue_list[i];
+			eth_rx(gmac, queue, queue->rx_check_armed);
+		}
+	}
+
+	for (i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+		queue = &dev_data->queue_list[i];
+		queue->rx_check_armed = queue->rx_bna;
+		queue->rx_bna = false;
+		queue->rx_check_released = queue->rx_released;
+	}
+
+	irq_unlock(key);
+
+	if (stalled != 0U) {
+		LOG_WRN("%s receiver stalled (queues 0x%x), restarted (%u)",
+			dev->name, stalled, dev_data->rx_restart_count);
+	}
+
+	(void)k_work_reschedule(&dev_data->rx_check_work,
+				K_MSEC(CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS));
+}
+
 static void phy_link_state_changed(const struct device *pdev,
 				   struct phy_link_state *state,
 				   void *user_data)
@@ -1761,10 +1916,21 @@ static void phy_link_state_changed(const struct device *pdev,
 
 		/* Set up link */
 		link_configure((Gmac *)DEVICE_MMIO_GET(dev), state->speed);
+
+		if (CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS > 0) {
+			for (int i = 0; i < GMAC_ACTIVE_QUEUE_NUM; i++) {
+				dev_data->queue_list[i].rx_bna = false;
+				dev_data->queue_list[i].rx_check_armed = false;
+			}
+			(void)k_work_reschedule(&dev_data->rx_check_work,
+						K_MSEC(CONFIG_ETH_SAM_GMAC_RX_STALL_CHECK_MS));
+		}
 	} else if (!is_up && dev_data->link_up) {
 		/* Announce link down status */
 		dev_data->link_up = false;
 		net_eth_carrier_off(dev_data->iface);
+
+		(void)k_work_cancel_delayable(&dev_data->rx_check_work);
 	}
 }
 
@@ -1792,6 +1958,7 @@ static void eth_iface_init(struct net_if *iface)
 	int i;
 
 	dev_data->iface = iface;
+	k_work_init_delayable(&dev_data->rx_check_work, rx_check_work_handler);
 
 	ethernet_init(iface);
 

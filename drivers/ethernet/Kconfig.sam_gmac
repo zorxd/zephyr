@@ -78,6 +78,17 @@ config ETH_SAM_GMAC_BUF_RX_COUNT
 	  fit at least two Ethernet frames: one being received by the GMAC module
 	  and the other being processed by the higher layer networking stack.
 
+config ETH_SAM_GMAC_RX_STALL_CHECK_MS
+	int "Receiver stall check period [ms]"
+	default 1000
+	range 0 60000
+	help
+	  The GMAC receiver can stop after a "buffer not available" event:
+	  reception stays enabled and the receive descriptors are free again,
+	  but no frame is received or counted until reception is restarted.
+	  While the link is up, the driver checks the receiver at this period
+	  and restarts it when it finds it stalled. 0 disables the check.
+
 config PTP_CLOCK_SAM_GMAC
 	bool "SAM GMAC PTP clock driver support"
 	default y
