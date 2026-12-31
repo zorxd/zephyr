@@ -337,45 +337,6 @@ static void rtc_disable_interrupt(rtc_registers_t *regs, uint16_t alarm_id)
 	regs->MODE2.RTC_INTENCLR = alarm_int;
 }
 
-static uint16_t rtc_get_interrupt_flags(const rtc_registers_t *regs, uint16_t *alarm_id)
-{
-	uint16_t int_status = regs->MODE2.RTC_INTFLAG;
-
-	if ((int_status & RTC_MODE2_INTFLAG_ALARM0_Msk) == RTC_MODE2_INTFLAG_ALARM0_Msk) {
-		*alarm_id = RTC_MCHP_ALARM_1;
-	}
-#ifdef CONFIG_RTC_MCHP_SUPPORTS_DUAL_ALARM
-	else if ((int_status & RTC_MODE2_INTFLAG_ALARM1_Msk) == RTC_MODE2_INTFLAG_ALARM1_Msk) {
-		*alarm_id = RTC_MCHP_ALARM_2;
-	}
-#endif /* CONFIG_RTC_MCHP_SUPPORTS_DUAL_ALARM */
-	else {
-		LOG_ERR("Invalid alarm interrupt flag detected");
-	}
-
-	return int_status;
-}
-
-static void rtc_clear_interrupt_flags(rtc_registers_t *regs, uint16_t alarm_id)
-{
-	uint16_t alarm_status = 0;
-
-	if (alarm_id == RTC_MCHP_ALARM_1) {
-		alarm_status = RTC_MODE2_INTFLAG_ALARM0_Msk;
-	}
-#ifdef CONFIG_RTC_MCHP_SUPPORTS_DUAL_ALARM
-	else if (alarm_id == RTC_MCHP_ALARM_2) {
-		alarm_status = RTC_MODE2_INTFLAG_ALARM1_Msk;
-	}
-#endif /* CONFIG_RTC_MCHP_SUPPORTS_DUAL_ALARM */
-	else {
-		LOG_ERR("Invalid alarm_id: %u", alarm_id);
-		return;
-	}
-
-	regs->MODE2.RTC_INTFLAG = alarm_status;
-}
-
 /*
  * Get the supported alarm interrupt flags for the RTC.
  *
@@ -496,19 +457,26 @@ static int rtc_get_calibration_value(const rtc_registers_t *regs, uint32_t *cali
 #endif /* CONFIG_RTC_CALIBRATION */
 
 #ifdef CONFIG_RTC_ALARM
+#ifdef CONFIG_RTC_MCHP_SUPPORTS_DUAL_ALARM
+BUILD_ASSERT(RTC_MODE2_INTFLAG_ALARM1_Msk == (RTC_MODE2_INTFLAG_ALARM0_Msk << 1),
+	     "ALARM1 flag must follow ALARM0 flag");
+#endif /* CONFIG_RTC_MCHP_SUPPORTS_DUAL_ALARM */
+
 static void rtc_mchp_isr(const struct device *dev)
 {
 	struct rtc_mchp_dev_data *data = dev->data;
 	const struct rtc_mchp_dev_config *const cfg = dev->config;
-	uint16_t alarm_id = -1;
+	rtc_registers_t *regs = cfg->regs;
 
-	/* Get the interrupt flags and the alarm ID and clear the interrupt flags */
-	uint16_t rtc_int_flag = rtc_get_interrupt_flags(cfg->regs, &alarm_id);
+	/* Only handle the enabled alarms which fired, and clear their flags */
+	uint16_t rtc_int_flag = regs->MODE2.RTC_INTFLAG & regs->MODE2.RTC_INTENSET &
+				RTC_SUPPORTED_ALARM_INT_FLAGS;
 
-	rtc_clear_interrupt_flags(cfg->regs, alarm_id);
+	regs->MODE2.RTC_INTFLAG = rtc_int_flag;
 
-	for (uint8_t alarm = 0; alarm <= alarm_id; alarm++) {
-		if ((rtc_int_flag & RTC_SUPPORTED_ALARM_INT_FLAGS) != 0) {
+	for (uint16_t alarm = 0; alarm < cfg->alarms_count; alarm++) {
+		/* ALARMn flags are consecutive bits starting at ALARM0 */
+		if ((rtc_int_flag & (RTC_MODE2_INTFLAG_ALARM0_Msk << alarm)) != 0) {
 			if (data->alarms[alarm].alarm_cb != NULL) {
 				data->alarms[alarm].alarm_cb(dev, alarm,
 							     data->alarms[alarm].alarm_user_data);
